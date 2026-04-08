@@ -1,7 +1,7 @@
 ---
 name: quick-agent-deployer
-version: "1.1.0"
-description: "Coordinator for Quick Agent Deployer — routes to the correct deployment step based on current state. Deploys a functional local AI agent with maximum capabilities and minimum friction."
+version: "1.2.0"
+description: "Coordinator for Quick Agent Deployer — routes to the correct deployment step based on current state. Deploys a functional local AI agent with maximum capabilities and minimum friction. v1.2: Multi-provider model catalog (Gemma, Qwen3, Phi-4, Llama 3.2, DeepSeek, Granite, SmolLM2, FunctionGemma), potato/low tier hardware support, task-specific secondary selection, multi-provider cloud overflow (Gemini, Groq, OpenAI, Together, OpenRouter, Cerebras) with free+paid tier support, llamafile alternative runtime, low-spec optimizations."
 ---
 
 # Quick Agent Deployer — Coordinator

@@ -34,7 +34,8 @@ def load_config():
 config = load_config()
 
 # --- Model Initialization with Multi-Model Routing ---
-# Uses LiteLLM's Router for automatic fallback: primary → secondary → Gemini.
+# Uses LiteLLM's Router for automatic fallback: primary → secondary → cloud providers.
+# Cloud providers support both free and paid tiers via configurable rate limiters.
 # If litellm Router is unavailable, falls back to single-model LiteLLMModel.
 
 def build_model():
@@ -55,8 +56,24 @@ def build_model():
             },
         },
     ]
-    # Add Gemini as third fallback if API key is configured
-    if config.get("gemini_api_key"):
+    # Add all configured cloud providers to the fallback chain
+    # Each provider in cloud_providers has: api_key, tier (free/paid), model, rpm_limit, rpd_limit
+    cloud_providers = config.get("cloud_providers", {})
+    for provider_name, provider_config in cloud_providers.items():
+        if provider_config.get("api_key"):
+            params = {
+                "model": provider_config.get("model", f"{provider_name}/default"),
+                "api_key": provider_config["api_key"],
+            }
+            # Some providers need api_base (e.g., Azure, custom endpoints)
+            if provider_config.get("api_base"):
+                params["api_base"] = provider_config["api_base"]
+            model_list.append({
+                "model_name": "agent-model",
+                "litellm_params": params,
+            })
+    # Legacy support: if gemini_api_key is set at top level (v1.1 format), add it
+    if config.get("gemini_api_key") and "gemini" not in cloud_providers:
         model_list.append({
             "model_name": "agent-model",
             "litellm_params": {

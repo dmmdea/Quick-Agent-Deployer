@@ -117,3 +117,90 @@ For stretch/reach deployments on tight VRAM:
 | Existing Ollama + models | `ollama list` | Skip re-download. Reuse existing. Only pull what's missing. |
 | Existing OpenWebUI | Port 3000 responds | Offer to reuse. Only deploy new if user confirms. |
 | KV cache fragmentation (long sessions) | Performance degrades over time | Restart llama-server to clear. Note in cheat sheet. |
+| Pre-AVX2 CPU (pre-2013) | CPU flags lack `avx2` | Ollama/llama.cpp falls back to scalar code. ~3-5x slower. Warn user and recommend smallest possible model. |
+| Very low RAM (≤4GB) | Total RAM ≤ 4GB | Potato tier. Set aggressive Ollama env vars. See Low-Spec section below. |
+
+---
+
+## Low-Spec Optimizations (Potato + Low Tier)
+
+This section covers optimizations for systems with ≤8GB RAM, no GPU, or very weak GPUs. These are loaded by qad-scaffold and qad-verify for potato/low tier deployments.
+
+### Ollama Environment Variables
+
+Set these BEFORE starting Ollama. On Windows: System Environment Variables. On Linux/Mac: export in shell profile or systemd unit.
+
+| Variable | Potato (≤4GB) | Low (8GB) | Default | Why |
+|---|---|---|---|---|
+| `OLLAMA_KEEP_ALIVE` | `0` | `60` (seconds) | `5m` | Controls how long models stay in RAM after last request. `0` = unload immediately, freeing RAM for the OS. Critical on ≤4GB. |
+| `OLLAMA_NUM_PARALLEL` | `1` | `1` | `1` | Max concurrent requests per model. Each parallel slot multiplies context memory. Never increase on low-spec. |
+| `OLLAMA_MAX_LOADED_MODELS` | `1` | `1` | `3` | Only keep one model in memory. Prevents multi-model RAM fights. |
+| `OLLAMA_KV_CACHE_TYPE` | `q8_0` | `q8_0` | `f16` | Quantized KV cache. 50% memory savings with minimal quality loss. |
+
+**How Ollama loads models:** Ollama uses mmap by default — the model file is memory-mapped, so the OS can page parts in/out as needed. On systems with swap enabled, this means models larger than physical RAM can technically load, but performance degrades severely as pages swap to disk. **Recommendation for potato tier:** Disable swap during inference if the model fits in RAM; enable swap only as a safety net if it doesn't.
+
+### Context Window Tuning for Low-Spec
+
+Context window size directly impacts RAM usage through the KV cache. Reducing context is the single most impactful optimization on low-spec hardware.
+
+| Tier | Max Context | KV Cache Size (q8_0) | Why |
+|---|---|---|---|
+| Potato (≤4GB) | 2048 tokens | ~50-100 MB | Minimum viable for basic agent tool calls |
+| Low (8GB) | 4096 tokens | ~100-200 MB | Sufficient for most agent patterns including multi-step tool use |
+| Standard (16GB+) | 8192 tokens | ~200-400 MB | Comfortable for complex conversations |
+
+**Minimum for agents:** Agent tool-call patterns (system prompt + tool definitions + user query + tool call + tool result + response) typically need 1500-3000 tokens. 2048 is tight but workable if tool definitions are concise. 4096 provides comfortable headroom.
+
+**How to set context in Ollama:** Use `num_ctx` parameter in the API request or create a Modelfile with `PARAMETER num_ctx 2048`. In agent-config.json, the scaffold step sets this per-model.
+
+### Quantization for Dense Small Models
+
+Dense models ≤3B are significantly more tolerant of aggressive quantization than MoE models. The MoE quantization blacklist (IQ3_XXS and below) does NOT apply to dense models.
+
+| Quant | Size Reduction | Quality Impact (≤3B Dense) | When to Use |
+|---|---|---|---|
+| Q4_K_M | ~60% of FP16 | Minimal (~1-3% benchmark drop) | Default for all tiers |
+| Q3_K_M | ~50% of FP16 | Moderate (~5-10% drop) | Potato tier when Q4_K_M doesn't fit |
+| Q2_K | ~40% of FP16 | Noticeable (~15-20% drop) | Emergency only — 2GB RAM systems |
+| IQ2_XXS | ~30% of FP16 | Heavy (~25-30% drop) | Last resort before switching to smaller model |
+
+**Decision logic:** Always try the next smaller model at Q4_K_M before dropping quantization on the current model. Example: `qwen3:1.7b` at Q4_K_M is almost always better than `llama3.2:3b` at Q2_K.
+
+### Speculative Decoding (llama-server only)
+
+Speculative decoding uses a tiny "draft" model to predict tokens, which the larger "target" model then verifies in batch. This can yield 1.5-2x speedup on CPU because verification is cheaper than generation.
+
+**Status:** Available in llama-server via `--model-draft` flag. Ollama has an open PR (#8134) but not yet merged as of v1.2.
+
+**Setup:**
+```bash
+llama-server \
+  -m /path/to/target-model.gguf \
+  --model-draft /path/to/draft-model.gguf \
+  --draft-max 8 \
+  --threads [physical-cores] \
+  --ctx-size 2048 \
+  --port 8080
+```
+
+**Recommended draft/target pairs:**
+
+| Draft Model | Target Model | Expected Speedup | Notes |
+|---|---|---|---|
+| `smollm2:135m` | `qwen3:1.7b` | ~1.5-1.8x | Best for potato tier |
+| `gemma3:270m` | `llama3.2:3b` | ~1.5-1.7x | Good general pair |
+| `gemma3:270m` | `phi4-mini` | ~1.4-1.6x | Different architectures, lower acceptance |
+
+**Requirements:** Both models must be GGUF format. Draft model should be same architecture family as target for best acceptance rates, but cross-architecture works with reduced speedup.
+
+### Agent Architecture Adaptations for Weak Hardware
+
+**Shorter system prompts:** On sub-1B models, every token of system prompt costs real speed. The scaffold step generates minimal system prompts for potato tier — identity + core instructions only, no verbose backstories.
+
+**Lazy tool loading:** Instead of importing all 10 tools at agent startup, potato tier agents declare tools as strings and only import the module when a tool is actually called. Reduces startup memory and initial prompt size.
+
+**Reduced max_steps:** Potato tier agents default to `max_steps=8` (vs 15 for standard). Prevents runaway loops that exhaust quota/time on slow hardware.
+
+**Simpler tool-call format:** Sub-1B models struggle with complex JSON tool-call schemas. For potato tier, the scaffold step uses a simplified `TOOL: tool_name(arg)` format that tiny models handle more reliably than full OpenAI function-calling JSON.
+
+**Cloud-first complex tasks:** On potato tier, the agent script includes a complexity estimator. If the user's request appears to require multi-step reasoning or long output, it routes directly to cloud overflow (if configured) rather than attempting locally. Simple tasks (file reads, lookups, short answers) stay local.
