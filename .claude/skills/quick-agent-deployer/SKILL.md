@@ -1,5 +1,6 @@
 ---
 name: quick-agent-deployer
+version: "1.1.0"
 description: "Coordinator for Quick Agent Deployer — routes to the correct deployment step based on current state. Deploys a functional local AI agent with maximum capabilities and minimum friction."
 ---
 

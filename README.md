@@ -1,4 +1,4 @@
-# Quick Agent Deployer (v1.1)
+# Quick Agent Deployer (v1.1.0)
 
 Deploy a functional local AI agent with maximum capabilities and minimum friction. Auto-profiles hardware, selects optimal model(s) and agent framework, generates all scripts and configs, and verifies everything works.
 
