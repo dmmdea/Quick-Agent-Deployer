@@ -1,0 +1,35 @@
+# Runtime state files (generated during deployment)
+state/
+*.json
+!agent-config.json
+
+# Agent runtime files
+_Memory_Agent_Hub.md
+_Memory_Agent_Archive.md
+_Progress_Agent_ActiveTask.md
+tools/
+sources/
+research-cache/
+.chroma_db/
+
+# Model files (too large for git)
+*.gguf
+models/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
