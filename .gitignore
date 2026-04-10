@@ -1,4 +1,4 @@
-# Packaged skill files
+﻿# Packaged skill files
 dist/
 
 # Runtime state files (generated during deployment)
@@ -36,3 +36,7 @@ desktop.ini
 .idea/
 *.swp
 *.swo
+
+# Source monolith and eval artifacts
+QAD_v2_Skill.md
+*.html

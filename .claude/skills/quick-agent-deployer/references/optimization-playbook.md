@@ -1,206 +1,258 @@
-# Optimization Playbook (Zora Learnings)
+﻿# QAD v2 — Optimization Playbook
 
-Extracted from Quick Agent Deployer v1.1 Playbook — Section 9.
-This file is loaded by qad-scaffold and qad-verify for stretch/reach deployments.
+## Purpose
 
----
-
-## The Core Problem
-
-When a model doesn't fully fit in GPU VRAM, the inference engine must split tensors across GPU memory and system RAM. Ollama handles this automatically but **incorrectly for MoE architectures** — its VRAM estimator miscalculates MoE layer sizes, silently overflows to CUDA_Host, and delivers worse-than-CPU performance while falsely reporting GPU offload.
-
-The solution: bypass Ollama entirely for these models. Use `llama-server` with precise tensor-level control.
+Reference for llama-server flags, KV cache quantization tiers, context sizing, and performance edge cases. Loaded by phase-install.md (tq3_0 quality gate) and phase-verify.md (benchmark thresholds).
 
 ---
 
-## MoE Tensor Splitting (`--cpu-moe`)
+## 1. KV Cache Quantization Tiers
 
-MoE models (Gemma 4 E2B, E4B, 27B) have two categories of tensors:
+KV cache quantization shrinks the memory footprint of the attention cache, enabling larger context windows on the same hardware.
 
-| Category | What | VRAM behavior | Placement |
-|---|---|---|---|
-| **Always-active** | Attention layers (Q/K/V), embeddings, shared expert, layer norms | Accessed every token, needs fast memory | → **GPU VRAM** |
-| **Conditionally-active** | 128 routed expert FFNs | Only 8/128 active per token (~6.25%), but all must be in memory | → **System RAM** |
+| Tier | Type | Memory Multiplier | Context Gain | Status | When to Use |
+|---|---|---|---|---|---|
+| Baseline | f16 | 1× | — | Always available | Debugging only; never ship |
+| Default | q8_0 | ~0.5× | ~2× context | ✅ Recommended | All deployments |
+| Standard | q4_0 | ~0.25× | ~4× context | ⚠️ Sanity check required | User requests larger context |
+| Experimental | tq3_0 | ~0.20× | ~4.9× context | 🧪 Quality gate required | Power users only |
 
-The `--cpu-moe` flag automates this split. It's equivalent to `--override-tensor "\.ffn_(up|down|gate)_exps=CPU"` but without the regex error risk.
-
-Combined with `--n-gpu-layers 999`, the command pushes everything to GPU first, then `--cpu-moe` rips the expert FFNs back to CPU. Result: attention on fast VRAM, experts on ample system RAM.
-
----
-
-## VRAM Budget Calculator
-
-The skill calculates the exact VRAM budget for any hardware profile:
+### q8_0 (Default — Always Use)
 
 ```
-VRAM Budget = [Total VRAM] - [Currently Used VRAM]
-
-Allocation:
-  Dense layers (Q4_K_M):     ~[calculated] GB  → GPU
-  SWA buffer (single slot):  ~0.3 GB           → GPU
-  KV cache (ctx × q8_0):     ~[calculated] GB  → GPU
-  CUDA runtime overhead:     ~0.8 GB           → GPU
-  ─────────────────────────────────────
-  Total GPU allocation:      ~[sum] GB
-  Remaining margin:          ~[margin] GB
-
-  MoE experts (128 routed):  ~[calculated] GB  → System RAM
-  System RAM required:       [expert size] + 4GB OS overhead
+--cache-type-k q8_0 --cache-type-v q8_0
 ```
 
-If total GPU allocation exceeds available VRAM: reduce context size or drop to a lighter model. The skill never generates a configuration that will OOM.
+No quality degradation. No gate required. Use for all standard deployments.
+
+### q4_0 (Standard Option — Sanity Check Required)
+
+Before enabling q4_0, run the sanity check procedure defined in phase-install.md § q4_0 Sanity Check. Abort and fall back to q8_0 if the check fails.
+
+Flags:
+```
+--cache-type-k q4_0 --cache-type-v q4_0
+```
+
+Common failure modes: factual drift on long conversations, repetition loops after ~8K tokens.
+
+### tq3_0 (Experimental — Mandatory Quality Gate)
+
+TurboQuant 3-bit. Highest compression. Non-trivial quality risk on some models.
+
+Flags:
+```
+--cache-type-k tq3_0 --cache-type-v tq3_0
+```
+
+The full 5-test quality gate is defined in phase-install.md § tq3_0 Quality Gate. Gate includes:
+1. Multi-hop reasoning (3-hop chain)
+2. Long-context retrieval (needle-in-haystack, 50% depth)
+3. Code generation (function + unit test, syntax + logic check)
+4. Instruction following (6-constraint task)
+5. Consistency (same question ×3 paraphrases, variance check)
+
+**Auto-revert triggers:** Any test scoring below threshold causes automatic revert to q8_0.
+
+Do not offer tq3_0 as a default option. Present only when the user explicitly requests maximum context.
 
 ---
 
-## Critical Optimization Flags
+## 2. llama-server Critical Flags
 
-Every stretch/reach launch script includes these flags. Each has a specific, documented reason.
+### Complete Flag Reference
 
-| Flag | Value | Why |
-|---|---|---|
-| `--n-gpu-layers 999` | Always | Push all layers toward GPU queue |
-| `--cpu-moe` | Always (MoE models) | Rip expert FFNs back to system RAM after ngl pushes them to GPU |
-| `--ctx-size [N]` | Calculated from VRAM budget | Hard cap prevents KV cache overflow. Default 8192 for ≤8GB VRAM. |
-| `-np 1` | Always on <16GB VRAM | **Mission critical.** Prevents SWA buffer from multiplying across parallel slots (900MB → 300MB). |
-| `--cache-type-k q8_0` | Always | 50% KV cache compression with <5% speed loss |
-| `--cache-type-v q8_0` | Always | Same. **q4_0 is permanently blacklisted** — 92% prefill degradation, worse precision than the compression saves |
-| `--flash-attn` | Always (GPU deployments) | Optimizes attention computation on GPU-resident dense layers |
-| `--threads [N]` | Physical cores only | Map to real cores, not hyperthreads, for CPU-bound expert evaluation |
-| `--jinja` | Always (Gemma 4 models) | Required for Gemma 4's non-standard chat template and tool-calling format |
-| `GGML_CUDA_DISABLE_GRAPHS=1` | Always (split-device) | Prevents CUDA graph capture crash on split-device MoE inference |
-
----
-
-## Quantization Rules
-
-| Quant | Use case | Status |
-|---|---|---|
-| Q5_K_M | Best quality, larger file | Preferred when VRAM/RAM allows |
-| Q4_K_M | Standard, good quality/size balance | Default for most deployments |
-| IQ3_XXS and below | Extreme compression | **Not recommended.** MoE models are acutely sensitive to quantization noise — routing decisions degrade, expert specialization collapses. The math doesn't work: even IQ2_XXS (9.66GB) still overflows 8GB VRAM after KV cache + CUDA overhead. |
-
----
-
-## Context Size Recommendations
-
-| Available VRAM (after model load) | Max safe context (q8_0 KV cache) | Status |
-|---|---|---|
-| ~2.5 GB free | 8,192 tokens | ✅ Safe / Optimal |
-| ~3.5 GB free | 12,288 tokens | ✅ Comfortable |
-| ~5.0 GB free | 16,384 tokens | ⚠️ Marginal — monitor |
-| <2.0 GB free | 4,096 tokens | ⚠️ Tight — reduce if unstable |
-
----
-
-## OpenWebUI Performance Notes
-
-For stretch/reach deployments on tight VRAM:
-- **Disable auto-title generation** in OpenWebUI settings — it triggers background inference requests that cause KV cache fragmentation and race conditions during the prompt-decode handoff.
-- **Single-session usage** — the `-np 1` flag limits to one concurrent request. Opening multiple chat tabs will queue, not parallelize.
-
----
-
-## Edge Cases
-
-| Situation | Detection | Handling |
-|---|---|---|
-| Laptop on battery + dGPU | Power source check (Windows/Mac) | Warn: "Plug in for sustained inference. Battery mode may throttle GPU." |
-| WSL2 on Windows | `/proc/version` contains "microsoft" | Docker networking: use `--network host` not port mapping. GPU passthrough: do NOT install NVIDIA drivers in WSL2, host driver handles it. |
-| Old NVIDIA GPU (Pascal/Turing) | CUDA compute capability < 7.0 | Route to CPU inference or compatible quantization |
-| VRAM in use by other processes | `nvidia-smi` current vs. total | Use *available* VRAM not total. Warn if <2GB free. |
-| No Docker | `docker --version` fails | Skip OpenWebUI. Use SmolAgents terminal mode + optional Gradio fallback. |
-| No Python | `python --version` fails | Generate install instructions first (winget/brew/apt). Pause until confirmed. |
-| Corporate proxy | Probe Ollama download + Docker Hub | Offline model transfer instructions. Pre-built Docker image export/import. |
-| Port conflicts | Probe all required ports | Auto-remap to next available (checking ALL reserved ports: 3000, 3001, 8080, 8888, 11434). Never remap to another reserved port. |
-| AMD GPU without ROCm | `rocm-smi` fails on AMD | Fall back to CPU inference. Note ROCm install for future speedup. |
-| Multiple GPUs | `nvidia-smi` lists >1 | Pick strongest by VRAM. Note count. Ollama/llama-server handle multi-GPU automatically. |
-| Existing Ollama + models | `ollama list` | Skip re-download. Reuse existing. Only pull what's missing. |
-| Existing OpenWebUI | Port 3000 responds | Offer to reuse. Only deploy new if user confirms. |
-| KV cache fragmentation (long sessions) | Performance degrades over time | Restart llama-server to clear. Note in cheat sheet. |
-| Pre-AVX2 CPU (pre-2013) | CPU flags lack `avx2` | Ollama/llama.cpp falls back to scalar code. ~3-5x slower. Warn user and recommend smallest possible model. |
-| Very low RAM (≤4GB) | Total RAM ≤ 4GB | Potato tier. Set aggressive Ollama env vars. See Low-Spec section below. |
-
----
-
-## Low-Spec Optimizations (Potato + Low Tier)
-
-This section covers optimizations for systems with ≤8GB RAM, no GPU, or very weak GPUs. These are loaded by qad-scaffold and qad-verify for potato/low tier deployments.
-
-### Ollama Environment Variables
-
-Set these BEFORE starting Ollama. On Windows: System Environment Variables. On Linux/Mac: export in shell profile or systemd unit.
-
-| Variable | Potato (≤4GB) | Low (8GB) | Default | Why |
-|---|---|---|---|---|
-| `OLLAMA_KEEP_ALIVE` | `0` | `60` (seconds) | `5m` | Controls how long models stay in RAM after last request. `0` = unload immediately, freeing RAM for the OS. Critical on ≤4GB. |
-| `OLLAMA_NUM_PARALLEL` | `1` | `1` | `1` | Max concurrent requests per model. Each parallel slot multiplies context memory. Never increase on low-spec. |
-| `OLLAMA_MAX_LOADED_MODELS` | `1` | `1` | `3` | Only keep one model in memory. Prevents multi-model RAM fights. |
-| `OLLAMA_KV_CACHE_TYPE` | `q8_0` | `q8_0` | `f16` | Quantized KV cache. 50% memory savings with minimal quality loss. |
-
-**How Ollama loads models:** Ollama uses mmap by default — the model file is memory-mapped, so the OS can page parts in/out as needed. On systems with swap enabled, this means models larger than physical RAM can technically load, but performance degrades severely as pages swap to disk. **Recommendation for potato tier:** Disable swap during inference if the model fits in RAM; enable swap only as a safety net if it doesn't.
-
-### Context Window Tuning for Low-Spec
-
-Context window size directly impacts RAM usage through the KV cache. Reducing context is the single most impactful optimization on low-spec hardware.
-
-| Tier | Max Context | KV Cache Size (q8_0) | Why |
+| Flag | Value | Purpose | Required When |
 |---|---|---|---|
-| Potato (≤4GB) | 2048 tokens | ~50-100 MB | Minimum viable for basic agent tool calls |
-| Low (8GB) | 4096 tokens | ~100-200 MB | Sufficient for most agent patterns including multi-step tool use |
-| Standard (16GB+) | 8192 tokens | ~200-400 MB | Comfortable for complex conversations |
+| `--model` | path/to/model.gguf | Model file path | Always |
+| `--n-gpu-layers` | 999 | Offload all layers to GPU | Always (Ollama handles this automatically) |
+| `--cpu-moe` | (flag, no value) | Route MoE expert FFNs to CPU RAM | MoE models (Mixtral, Qwen MoE, DeepSeek MoE) |
+| `--ctx-size` | see table below | Context window size | Always |
+| `-np` | 1 | Parallel slots (1 = no multi-session overhead) | Always for <16GB VRAM |
+| `--cache-type-k` | q8_0 | Key cache quantization | Always |
+| `--cache-type-v` | q8_0 | Value cache quantization | Always |
+| `--flash-attn` | (flag) | Flash Attention 2 (reduces VRAM ~30%) | Always when supported |
+| `--threads` | N_physical_cores | CPU threads for non-GPU layers | Always |
+| `--jinja` | (flag) | Enable Jinja2 chat templates | Always for instruct models |
+| `--host` | 0.0.0.0 | Bind address | Multi-container access |
+| `--port` | 8080 | API port | Always |
 
-**Minimum for agents:** Agent tool-call patterns (system prompt + tool definitions + user query + tool call + tool result + response) typically need 1500-3000 tokens. 2048 is tight but workable if tool definitions are concise. 4096 provides comfortable headroom.
+### Environment Variables
 
-**How to set context in Ollama:** Use `num_ctx` parameter in the API request or create a Modelfile with `PARAMETER num_ctx 2048`. In agent-config.json, the scaffold step sets this per-model.
+| Variable | Value | Purpose |
+|---|---|---|
+| `GGML_CUDA_DISABLE_GRAPHS` | 1 | Required for split-device (GPU+CPU) setups |
+| `CUDA_VISIBLE_DEVICES` | 0 | Explicit GPU selection (multi-GPU: pick strongest by VRAM) |
 
-### Quantization for Dense Small Models
+### MoE Tensor Splitting (`--cpu-moe`)
 
-Dense models ≤3B are significantly more tolerant of aggressive quantization than MoE models. The MoE quantization blacklist (IQ3_XXS and below) does NOT apply to dense models.
+Mixture-of-Experts models (Mixtral, Qwen MoE, DeepSeek-R1 671B, Qwen3-235B-A22B) have two tensor types:
+- **Attention tensors** — small, high-bandwidth, must stay on VRAM
+- **Expert FFN tensors** — large, lower-bandwidth, can live in CPU RAM
 
-| Quant | Size Reduction | Quality Impact (≤3B Dense) | When to Use |
-|---|---|---|---|
-| Q4_K_M | ~60% of FP16 | Minimal (~1-3% benchmark drop) | Default for all tiers |
-| Q3_K_M | ~50% of FP16 | Moderate (~5-10% drop) | Potato tier when Q4_K_M doesn't fit |
-| Q2_K | ~40% of FP16 | Noticeable (~15-20% drop) | Emergency only — 2GB RAM systems |
-| IQ2_XXS | ~30% of FP16 | Heavy (~25-30% drop) | Last resort before switching to smaller model |
+Without `--cpu-moe`, Ollama's VRAM estimator silently overflows expert tensors into CUDA Host RAM. This causes stalls (data crosses PCIe on every forward pass) and often crashes on smaller GPUs.
 
-**Decision logic:** Always try the next smaller model at Q4_K_M before dropping quantization on the current model. Example: `qwen3:1.7b` at Q4_K_M is almost always better than `llama3.2:3b` at Q2_K.
+With `--cpu-moe`, llama-server explicitly routes FFN expert tensors to RAM while keeping attention on VRAM. Result: stable inference at near-full GPU utilization.
 
-### Speculative Decoding (llama-server only)
+**Always use `--cpu-moe` for MoE models.** Never use Ollama's built-in serving for MoE models when the VRAM budget is tight.
 
-Speculative decoding uses a tiny "draft" model to predict tokens, which the larger "target" model then verifies in batch. This can yield 1.5-2x speedup on CPU because verification is cheaper than generation.
-
-**Status:** Available in llama-server via `--model-draft` flag. Ollama has an open PR (#8134) but not yet merged as of v1.2.
-
-**Setup:**
+Example launch (DeepSeek-R1-32B, 24GB GPU):
 ```bash
+GGML_CUDA_DISABLE_GRAPHS=1 \
 llama-server \
-  -m /path/to/target-model.gguf \
-  --model-draft /path/to/draft-model.gguf \
-  --draft-max 8 \
-  --threads [physical-cores] \
-  --ctx-size 2048 \
+  --model ~/models/deepseek-r1-32b-q4_k_m.gguf \
+  --n-gpu-layers 999 \
+  --cpu-moe \
+  --ctx-size 32768 \
+  -np 1 \
+  --cache-type-k q8_0 \
+  --cache-type-v q8_0 \
+  --flash-attn \
+  --threads 8 \
+  --jinja \
+  --host 0.0.0.0 \
   --port 8080
 ```
 
-**Recommended draft/target pairs:**
+---
 
-| Draft Model | Target Model | Expected Speedup | Notes |
-|---|---|---|---|
-| `smollm2:135m` | `qwen3:1.7b` | ~1.5-1.8x | Best for potato tier |
-| `gemma3:270m` | `llama3.2:3b` | ~1.5-1.7x | Good general pair |
-| `gemma3:270m` | `phi4-mini` | ~1.4-1.6x | Different architectures, lower acceptance |
+## 3. Context Size Recommendations
 
-**Requirements:** Both models must be GGUF format. Draft model should be same architecture family as target for best acceptance rates, but cross-architecture works with reduced speedup.
+Context size is computed per model, not per GPU. Primary constraint: `VRAM_budget = Total_VRAM - Model_VRAM - Overhead`.
 
-### Agent Architecture Adaptations for Weak Hardware
+### Formula
 
-**Shorter system prompts:** On sub-1B models, every token of system prompt costs real speed. The scaffold step generates minimal system prompts for potato tier — identity + core instructions only, no verbose backstories.
+```
+KV_cache_bytes = ctx_size × n_layers × n_heads × head_dim × 2 × dtype_bytes
+```
 
-**Lazy tool loading:** Instead of importing all 10 tools at agent startup, potato tier agents declare tools as strings and only import the module when a tool is actually called. Reduces startup memory and initial prompt size.
+Where:
+- `2` = key + value
+- `dtype_bytes` = 2 (f16) / 1 (q8_0) / 0.5 (q4_0) / ~0.41 (tq3_0)
 
-**Reduced max_steps:** Potato tier agents default to `max_steps=8` (vs 15 for standard). Prevents runaway loops that exhaust quota/time on slow hardware.
+### Safe Context Targets by Tier
 
-**Simpler tool-call format:** Sub-1B models struggle with complex JSON tool-call schemas. For potato tier, the scaffold step uses a simplified `TOOL: tool_name(arg)` format that tiny models handle more reliably than full OpenAI function-calling JSON.
+| Model Size | VRAM Budget | q8_0 Ctx | q4_0 Ctx | Notes |
+|---|---|---|---|---|
+| 3B–4B | 4GB | 16K | 32K | Phi-4 Mini, Qwen3-4B |
+| 7B–8B | 8GB | 16K | 32K | Qwen3-8B, Llama 3.1 8B |
+| 12B–14B | 12GB | 16K | 32K | Qwen3-14B |
+| 27B–32B | 20–24GB | 16K–32K | 32K–64K | Gemma4-27B, DeepSeek-R1-32B |
+| 70B+ | 48GB+ | 16K | 32K | Offload remainder with --cpu-moe |
 
-**Cloud-first complex tasks:** On potato tier, the agent script includes a complexity estimator. If the user's request appears to require multi-step reasoning or long output, it routes directly to cloud overflow (if configured) rather than attempting locally. Simple tasks (file reads, lookups, short answers) stay local.
+### Unified Memory Systems (Apple Silicon, AMD APU, Jetson)
+
+Treat all system RAM as VRAM budget. Use full 50% of RAM for Ollama inference (set `OLLAMA_MAX_LOADED_MODELS=1` to prevent model thrashing).
+
+```
+Apple M3 Pro 36GB → VRAM_budget = 18GB → 27B model fits; q8_0 ctx 32K
+AMD Ryzen AI 32GB → VRAM_budget = 16GB → 12B–14B model; q8_0 ctx 16K
+```
+
+---
+
+## 4. OpenWebUI Performance Notes
+
+### Disable Auto-Title Generation
+
+Auto-title generation runs a second inference call per conversation. On CPU-offloaded models this adds 2–5 seconds per session start.
+
+Turn off in OpenWebUI: Settings → Interface → Title Auto-Generation → Off
+
+### Single Parallel Slot (`-np 1`)
+
+With `-np 1`, llama-server serves one request at a time. This maximizes throughput for single-user deployments and prevents VRAM fragmentation from parallel KV caches.
+
+Multi-user deployments (shared server): increase `-np` to 2–4, but budget additional VRAM per slot: `extra_VRAM = ctx_size × kv_bytes_per_token × np`.
+
+### Temperature and Sampling
+
+For tool-call agents, use low temperature (0.1–0.3) and disable top-p sampling. Stochastic tool calls cause non-deterministic JSON output that breaks agent parsing.
+
+In `agent-config.json`:
+```json
+"temperature": 0.1,
+"top_p": 1.0,
+"top_k": 1
+```
+
+---
+
+## 5. Benchmark Thresholds
+
+Used by phase-verify.md to classify model performance:
+
+| Generation Speed | Classification | Action |
+|---|---|---|
+| ≥ 15 tok/s | ✅ Fast | No action |
+| 8–14 tok/s | ✅ Acceptable | Note in verify report |
+| 3–7 tok/s | ⚠️ Slow | Suggest lighter Executor model |
+| < 3 tok/s | ❌ Too slow | Block agent start; recommend model downgrade |
+
+Stretch model (llama-server) thresholds:
+| Generation Speed | Classification | Action |
+|---|---|---|
+| ≥ 10 tok/s | ✅ Acceptable | — |
+| 5–9 tok/s | ⚠️ Check flags | Re-read § 2; verify `--cpu-moe`, `--flash-attn`, `GGML_CUDA_DISABLE_GRAPHS=1` |
+| < 5 tok/s | ❌ Flag problem | Re-run with `-v` logging; check VRAM split |
+
+Benchmark warm-up: always discard first generation (cold start / model load). Measure tokens 2–5 and average.
+
+---
+
+## 6. Edge Cases
+
+| Scenario | Symptom | Fix |
+|---|---|---|
+| Laptop on battery | Generation 30–50% slower than plugged | Notify user; no fix available. Record in verify report. |
+| WSL2 with IPv6 enabled | DNS failures, model pull hangs | `echo -e "[network]\ngenerateResolvConf = false" >> /etc/wsl.conf` then `wsl --shutdown` |
+| Old NVIDIA GPU (compute < 7.5) | Flash Attention crashes | Remove `--flash-attn` flag; accept ~30% higher VRAM |
+| AMD GPU (ROCm < 5.7) | Ollama install fails | Ollama requires ROCm 5.7+. Use CPU-only mode. |
+| Docker Desktop not running | OpenWebUI container fails to start | Start Docker Desktop before `docker run` |
+| Port 11434 in use (not by Ollama) | `ollama serve` fails to bind | `lsof -i :11434` (Linux) / `netstat -ano | findstr 11434` (Windows) to find conflict |
+| MoE model OOM without `--cpu-moe` | CUDA out of memory after load | Add `--cpu-moe`; reload model |
+| Path with spaces (Windows) | Script execution fails silently | Use script-file pattern: write path to temp .txt, read in script |
+| tq3_0 not supported by llama.cpp version | Flag rejected at startup | Update llama-server to ≥ b3800; or fall back to q4_0 |
+| Multi-GPU system | Only one GPU used | Set `CUDA_VISIBLE_DEVICES=0,1` and verify `--n-gpu-layers` distributes across both |
+| Apple Silicon MPS fallback | `--n-gpu-layers` ignored by Ollama | Ollama uses Metal natively; `--n-gpu-layers` not needed. llama-server uses `--n-gpu-layers 999` with Metal. |
+| Jetson CUDA ldconfig missing | `libcuda.so` not found | `echo "/usr/local/cuda/lib64" | sudo tee /etc/ld.so.conf.d/cuda.conf && sudo ldconfig` |
+
+---
+
+## 7. llama-swap Configuration (Reasoner On-Demand)
+
+llama-swap intercepts Ollama API calls and routes by model name. Config file at `~/.config/llama-swap/config.yaml`.
+
+```yaml
+# Additive in Guest mode — never overwrite, append new model entry only
+models:
+  - name: "reasoner"
+    cmd: >
+      llama-server
+        --model ~/models/reasoner.gguf
+        --n-gpu-layers 999
+        --cpu-moe
+        --ctx-size 32768
+        -np 1
+        --cache-type-k q8_0
+        --cache-type-v q8_0
+        --flash-attn
+        --threads 8
+        --jinja
+        --port 8081
+    port: 8081
+    ttl: 300   # unload after 5 min idle
+```
+
+**Guest mode rule:** In Guest mode, QAD only appends the new Reasoner model entry. It never modifies existing entries or changes the `listen` port. If the file does not exist, create it fresh. If it exists, read current contents, append new model block, write back.
+
+Port for llama-swap proxy: 8082 (reserved). Do not remap.
+
+---
+
+## References
+
+- phase-install.md — q4_0 sanity check and tq3_0 quality gate procedures
+- phase-verify.md — benchmark execution and threshold enforcement
+- hardware-profiles.md — VRAM tier → model selection matrix
+- standalone-ops.md — KV cache swap procedure (hot-swap without full reinstall)

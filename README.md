@@ -1,105 +1,137 @@
-# Quick Agent Deployer (v1.2.0)
+﻿# Quick Agent Deployer v2.0.0
 
-Deploy a functional local AI agent with maximum capabilities and minimum friction. Auto-profiles hardware, selects optimal model(s) from a multi-provider catalog, installs infrastructure, generates agent scripts, and verifies everything works — from potato-tier hardware to NVIDIA Grace Hopper.
+Deploy a functional local AI agent with maximum capabilities and minimum friction. Auto-profiles hardware, selects optimal models, installs infrastructure, generates agent scripts, and verifies everything works.
 
-**Time to working agent:** ~15 minutes (Level 1) / ~25 minutes (Level 2)
+**Time to working agent:** ~15 minutes (Level 1 / SmolAgents) / ~25 minutes (Level 2 / CrewAI)
 
-## What's New in v1.2
+## What's New in v2.0
 
-- **18+ models** from Gemma, Qwen3, Phi-4, Llama 3.2, DeepSeek R1, SmolLM2, Granite — task-specific secondary selection
-- **Potato & low-tier support** — sub-1B models, aggressive Ollama env var tuning, 2K–4K context windows
-- **Multi-provider cloud overflow** — Groq, Gemini, OpenAI, Together, OpenRouter, Cerebras (free + paid tiers). Smart default: skill picks the best provider for your hardware, you just say "yes"
-- **llamafile alternative runtime** — zero-install single-executable inference for locked-down machines
-- **Low-spec optimizations** — `OLLAMA_KEEP_ALIVE`, `KV_CACHE_TYPE`, speculative decoding, context tuning
-- **MoE integration plan** — DeepSeek-V2-Lite 15.7B and Qwen3 30B-A3B identified for future addition
+v2 is a ground-up redesign based on a retrospective of 28 errors across 6 categories from v1 deployments. The most critical new category was **multi-agent cross-contamination** — agents clobbering each other's configs, ports, and shared infrastructure.
 
-## What This Does
+- **Phase 0 DISCOVER** — scans the environment before touching anything. Detects existing agents, running services, port conflicts, and WSL2 issues. Never existed in v1.
+- **Guest mode** — deploying alongside an existing agent automatically activates strict isolation: own directory, own ports, additive-only shared configs, no mutation of existing infrastructure.
+- **Crash-resumable state** — every phase writes an append-only `events` array. Resume mid-deployment from where it left off.
+- **Fixed model string normalization** — v1 silently used wrong model string formats. v2 enforces: `ollama_chat/` for SmolAgents, `ollama/` for CrewAI, `ChatOllama(model=...)` for LangGraph.
+- **Fixed CrewAI tool format** — v1 generated plain functions that CrewAI silently ignored. v2 uses `@tool` decorated functions (`from crewai.tools import tool`) for CrewAI >= 1.14.
+- **Cross-contamination audit in VERIFY** — dedicated Phase 4 check: file boundary scan, existing agent health recheck, shared config integrity, port conflict recheck.
+- **KV cache tiers** — q8_0 default (~2x context), q4_0 standard with sanity check, tq3_0 experimental with mandatory 5-test quality gate and auto-revert.
+- **Background polling** — long installs run as background processes polled by Claude. No more script handoff to the user.
+- **Persistent registries** — `~/qad-agents/.registry.toml` and `~/qad-agents/.ports.json` track all deployed agents across sessions.
 
-Quick Agent Deployer is a Cowork/Claude skill system that walks you through deploying a complete local AI agent stack:
+## Architecture
 
-- **DETECT** — Profiles hardware, infers use case, selects models from multi-provider catalog, recommends a cloud overflow provider
-- **INSTALL** — Installs Ollama (+ env vars for low-spec), pulls models, deploys OpenWebUI, verifies cloud APIs
-- **SCAFFOLD** — Generates agent scripts, tools, configs with `cloud_providers` object, potato-tier adaptations
-- **VERIFY** — Health checks with tier-aware speed thresholds, cloud overflow response test, env var verification
-- **EXTEND** — Smart add-on menu: auto-recommends cloud provider first for weak hardware, plus web search, RAG, speculative decoding
+```
+Phase 0 DISCOVER  ->  Phase 1 DETECT  ->  Phase 2 INSTALL
+                                                |
+Phase 5 CONNECT  <-  Phase 4 VERIFY  <-  Phase 3 SCAFFOLD
+
+Standalone ops (any time, non-destructive):
+  Model Swap  |  Mode Swap (Primary <-> Guest)  |  KV Cache Swap
+```
+
+| Phase | What happens |
+|---|---|
+| **DISCOVER** | Registry fast path, environment fingerprinting, existing agent detection, WSL2 pre-flight, mode decision |
+| **DETECT** | GPU/RAM probe, user profiling, model selection (Executor + Reasoner), KV cache recommendation |
+| **INSTALL** | Runtime setup, model pulls with background polling, llama-swap config, quality gates |
+| **SCAFFOLD** | agent-config.json, agent.py or crew.py + YAML, tool implementations, memory hub, launch/stop scripts |
+| **VERIFY** | Health checks, warm-up + benchmark, cross-contamination audit, verify report |
+| **CONNECT** | Extensions menu, orchestrator hookup (OpenAI-compatible + Zora SSE), OpenWebUI pipe, DEPLOYMENT.md |
+
+## Deployment Modes
+
+| Mode | When | Isolation |
+|---|---|---|
+| **Primary** | First agent on this machine | Full ownership of shared services |
+| **Guest** | Existing agent(s) already present | Own dir, own ports, read-only shared services, additive-only configs |
+| **Connected** | Joining an existing orchestrator | Registered as a service, full port map |
 
 ## Stack
 
 | Layer | Component | Purpose |
 |---|---|---|
-| Inference (comfortable) | **Ollama** | Runs models that fit fully in memory |
-| Inference (stretch) | **llama-server** | Precise tensor splitting for models exceeding VRAM |
-| Inference (alternative) | **llamafile** | Zero-install single-executable for locked-down machines |
-| Interface | **OpenWebUI** | Browser chat UI, connects to all backends |
-| Agent (Level 1) | **SmolAgents** | Single-agent, code-generation agent |
-| Agent (Level 2) | **CrewAI** | Multi-agent orchestration with role-based delegation |
-| Cloud overflow | **Groq / Gemini / OpenAI / +** | Optional cloud APIs (free or paid) via LiteLLM Router |
+| Inference (standard) | **Ollama** | Models that fit fully in memory |
+| Inference (stretch) | **llama-server** | Precise tensor splitting; required for MoE models (`--cpu-moe`) |
+| Model routing | **llama-swap** | On-demand Reasoner loading without keeping it hot |
+| Interface | **OpenWebUI** | Browser chat UI, auto-configured pipe file |
+| Agent L1 | **SmolAgents** | Single-agent, code-generation, fast iteration |
+| Agent L2 | **CrewAI >= 1.14** | Multi-agent with role-based delegation |
+| Cloud fallback | **Gemini 2.5 Flash** | Optional overflow for reasoning-heavy tasks |
+| Web search | **SearXNG** | Local, privacy-preserving search (Docker) |
 
-## Supported Hardware
+## Model Catalog (v2)
 
-Covers everything from 2GB RAM potato machines to NVIDIA Grace Hopper:
+| VRAM Tier | Executor | Reasoner | Level |
+|---|---|---|---|
+| <=4GB | SmolLM2-1.7B, Qwen3-0.6B | Gemma3-1B | L1 |
+| 6-8GB | Qwen3-8B, Gemma3-4B | Qwen3-8B | L1 |
+| 10-12GB | Qwen3-8B (q4_K_M) | Gemma3-12B, Qwen3-14B | L1-L2 |
+| 16-20GB | Qwen3-14B | Gemma4-27B, DeepSeek-R1-32B | L2 |
+| 24GB+ | Qwen3-14B, Phi-4 Mini | Gemma4-27B, Qwen3-32B | L2 |
+| 48GB+ / unified | Gemma4-27B | DeepSeek-R1-70B | L2 |
 
-- **Potato tier** — CPU-only, ≤4GB RAM (sub-1B models + cloud overflow)
-- **Low tier** — CPU-only or weak GPU, 8GB RAM
-- **Standard tier** — 16GB+ RAM, discrete GPU 6–12GB VRAM
-- **High tier** — 24GB+ VRAM or 48GB+ unified memory
-- Apple Silicon (M1–M4, 8GB–48GB+ unified)
-- AMD APU with RDNA 3 iGPU (16GB–32GB+ unified)
-- AMD discrete GPU (8GB–16GB+)
-- NVIDIA discrete GPU (4GB–24GB+ VRAM)
-- NVIDIA Jetson (8GB–32GB unified)
-- NVIDIA Grace Hopper (141GB unified)
+MoE models (Qwen3-30B-A3B, DeepSeek-R1-671B) require `--cpu-moe` via llama-server.
 
 ## Project Structure
 
 ```
 Quick-Agent-Deployer/
-├── README.md
-├── LICENSE
-├── docs/
-│   ├── playbook.md                           # Full deployment playbook
-│   ├── multi-session-guide.md                # How to run across sessions
-│   └── audits/
-│       ├── v1.0-initial-audit.md             # Initial audit report
-│       └── v1.1-post-remediation.md          # Post-fix audit report
-└── .claude/skills/
-    └── quick-agent-deployer/                 # Coordinator skill
-        ├── SKILL.md
-        └── references/
-            ├── hardware-profiles.md          # Model catalog + GPU → model decision matrix
-            ├── optimization-playbook.md      # MoE optimization, low-spec tuning, llama-server flags
-            ├── agent-scaffolds.md            # Complete agent scripts & tools
-            ├── moe-integration-plan.md       # Future: DeepSeek-V2-Lite + Qwen3 30B-A3B
-            └── steps/
-                ├── step-detect.md            # Step 1: Hardware profiling + cloud setup
-                ├── step-install.md           # Step 2: Infrastructure deployment
-                ├── step-scaffold.md          # Step 3: Agent generation
-                ├── step-verify.md            # Step 4: Health checks & benchmarks
-                └── step-extend.md            # Step 5: Progressive capabilities
++-- README.md
++-- CHANGELOG.md
++-- LICENSE
++-- docs/
+|   +-- audits/
+|       +-- v1.0-initial-audit.md
+|       +-- v1.1-post-remediation.md
+|       +-- v1.2-audit-prompt.md
++-- .claude/skills/
+    +-- quick-agent-deployer/
+        +-- SKILL.md                      Coordinator (~250 lines)
+        +-- INSTALL.md                    Setup guide
+        +-- references/
+            +-- phase-discover.md         Phase 0: Environment scan
+            +-- phase-detect.md           Phase 1: Hardware + model selection
+            +-- phase-install.md          Phase 2: Runtime + quality gates
+            +-- phase-scaffold.md         Phase 3: Agent code generation
+            +-- phase-verify.md           Phase 4: Health + contamination audit
+            +-- phase-connect.md          Phase 5: Extensions + orchestration
+            +-- standalone-ops.md         Model swap, mode swap, KV cache swap
+            +-- hardware-profiles.md      VRAM tiers -> model decision matrix
+            +-- optimization-playbook.md  llama-server flags, KV cache, edge cases
+            +-- agent-scaffolds.md        Complete code templates (all frameworks)
+            +-- environment-signatures.md Agent fingerprints for DISCOVER
 ```
 
 ## Usage
 
 ### In Cowork / Claude Desktop
 
-The skills are designed for multi-session use in Cowork. The coordinator skill automatically detects your progress and routes you to the next step:
+1. Open a Cowork session with this project folder selected
+2. Say **"Deploy a local agent"** — DISCOVER runs first, then routes based on what's found
+3. Follow the phase-by-phase walkthrough
+4. Resume any time — state is on disk in JSON event logs
 
-1. Start a Cowork session with this project folder selected
-2. Say "Deploy a local agent" — the coordinator routes to DETECT
-3. Follow the guided walkthrough — each step writes state files for the next
-4. Resume in a new session anytime — state is on disk, not in conversation memory
+### Trigger phrases
 
-### Manual
+`deploy agent` - `local AI` - `run models locally` - `set up Ollama` - `agent deployment` - `quick agent` - `deploy a local agent` - `local LLM setup` - `SmolAgents` - `CrewAI setup`
 
-If you prefer not to use skills, the docs/ folder includes a full playbook and multi-session guide.
+### Standalone operations (trigger any time)
+
+- **"Swap my model"** or **"switch to a faster model"** -> model swap procedure
+- **"Switch to guest mode"** -> mode swap
+- **"Enable q4_0 cache"** or **"maximize context"** -> KV cache swap
 
 ## Key Design Decisions
 
-- **Dual-engine inference:** Ollama for models that fit in memory, llama-server for precise tensor splitting when they don't. Ollama's MoE VRAM estimator is broken — this is non-negotiable.
-- **Smart defaults, not menus:** The skill picks the best model, cloud provider, and config for your hardware. You confirm or override — never presented with a wall of choices.
-- **Hand-holding never removed:** Technical users get bonus CLI alternatives and rationale. Non-technical users get plain-language step-by-step. Everyone gets the full walkthrough.
-- **State on disk, not memory:** Every decision and result is written to JSON state files. Sessions never rely on conversation memory.
-- **Potato tier is a first-class citizen:** Sub-1B models + cloud overflow makes even 2GB RAM machines useful for AI agent work.
+**Discover before deploying.** v1 jumped straight to hardware detection. v2 checks for existing agents first — cross-contamination was the most common real-world failure.
+
+**Guest by default when agents exist.** If any existing agent is detected, Guest mode activates automatically. The user can promote to Primary, but the safe default protects existing work.
+
+**Additive only in Guest mode.** Shared configs (llama-swap, systemd, port maps) are never overwritten — only appended.
+
+**Model strings are per-framework.** SmolAgents requires `ollama_chat/`, CrewAI requires `ollama/`. These look similar but produce silent failures when wrong.
+
+**Background polling.** `start_process` + polling loop replaces "here's a script to run." Claude handles the wait.
 
 ## License
 
