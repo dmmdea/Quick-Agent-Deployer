@@ -1,4 +1,6 @@
-﻿# Quick Agent Deployer v2.0.0
+# Quick Agent Deployer v2.0.0
+
+![License: MIT](https://img.shields.io/badge/License-MIT-green.svg) ![Claude Cowork Skill](https://img.shields.io/badge/Claude-Cowork_Skill-8A2BE2) ![Version](https://img.shields.io/badge/version-2.0.0-blue) ![100% Local](https://img.shields.io/badge/runs-100%25_local-orange) ![Frameworks](https://img.shields.io/badge/SmolAgents_·_CrewAI_·_LangGraph-555)
 
 Deploy a functional local AI agent with maximum capabilities and minimum friction. Auto-profiles hardware, selects optimal models, installs infrastructure, generates agent scripts, and verifies everything works.
 
